@@ -57,6 +57,7 @@ from hr_system_core import (
     build_yearly_stat_frame,
     calc_hr_ratio,
     calc_request_pct,
+    hr_cost_sum_from_note,
     sync_request_pct_columns,
     hq_revenue_base,
     delete_non_report_data,
@@ -826,7 +827,7 @@ def parse_personal_income_workbook(file_bytes: bytes) -> List[dict]:
 st.set_page_config(page_title="薪資報表匯入管理系統", layout="wide")
 init_db()
 
-APP_VERSION = "20260524-41"
+APP_VERSION = "20260524-42"
 
 st.markdown(
     """
@@ -1476,12 +1477,12 @@ elif section == "手動新增":
             with c5:
                 hr_date = pick_manual_date("m_hr_date")
 
-            st.markdown("**① 項目**")
+            st.markdown("**① 項目**（金額可填負數做沖銷／更正）")
             h1, h2, h3, h4 = st.columns(4)
             with h1:
                 hr_item = st.selectbox("項目", HR_MANUAL_ITEM_OPTIONS, key="m_hr_item")
             with h2:
-                hr_item_amount = st.number_input("金額", min_value=0.0, step=100.0, format="%.0f", key="m_hr_item_amount")
+                hr_item_amount = st.number_input("金額", step=100.0, format="%.0f", key="m_hr_item_amount")
             with h3:
                 hr_bonus_type = st.selectbox("獎項", [""] + BONUS_TYPE_OPTIONS, key="m_hr_bonus_type")
             with h4:
@@ -1490,23 +1491,23 @@ elif section == "手動新增":
             st.markdown("**② 法扣**")
             d1, d2 = st.columns(2)
             with d1:
-                hr_labor = st.number_input("勞保", min_value=0.0, step=100.0, format="%.0f", key="m_hr_labor")
+                hr_labor = st.number_input("勞保", step=100.0, format="%.0f", key="m_hr_labor")
             with d2:
-                hr_pension = st.number_input("勞退", min_value=0.0, step=100.0, format="%.0f", key="m_hr_pension")
+                hr_pension = st.number_input("勞退", step=100.0, format="%.0f", key="m_hr_pension")
 
             st.markdown("**③ 保費**")
             i1, i2 = st.columns(2)
             with i1:
-                hr_health = st.number_input("健保", min_value=0.0, step=100.0, format="%.0f", key="m_hr_health")
+                hr_health = st.number_input("健保", step=100.0, format="%.0f", key="m_hr_health")
             with i2:
-                hr_nhi2 = st.number_input("二代", min_value=0.0, step=100.0, format="%.0f", key="m_hr_nhi2")
+                hr_nhi2 = st.number_input("二代", step=100.0, format="%.0f", key="m_hr_nhi2")
 
             st.markdown("**④ 稅務**")
             t1, t2 = st.columns(2)
             with t1:
-                hr_income_tax = st.number_input("所得稅", min_value=0.0, step=100.0, format="%.0f", key="m_hr_income_tax")
+                hr_income_tax = st.number_input("所得稅", step=100.0, format="%.0f", key="m_hr_income_tax")
             with t2:
-                hr_business = st.number_input("執行業務所得", min_value=0.0, step=100.0, format="%.0f", key="m_hr_business")
+                hr_business = st.number_input("執行業務所得", step=100.0, format="%.0f", key="m_hr_business")
 
             hr_note_text = st.text_input("備註（可空白）", key="m_hr_note")
             submit_hr = st.form_submit_button("新增人事成本資料")
@@ -1580,7 +1581,7 @@ elif section == "手動新增":
             with s5:
                 sc_item = st.selectbox("項目", SITE_COST_ITEM_OPTIONS, key="m_sc_item")
             with s6:
-                sc_amount = st.number_input("金額", min_value=0.0, step=100.0, format="%.0f", key="m_sc_amount")
+                sc_amount = st.number_input("金額（可負數沖銷）", step=100.0, format="%.0f", key="m_sc_amount")
             with s7:
                 sc_remark = st.text_input("備註（可空白）", key="m_sc_remark")
             submit_sc = st.form_submit_button("新增案場成本資料")
@@ -1706,6 +1707,22 @@ elif section == "資料查詢":
                 for _, row in edited.iterrows():
                     rid = int(row["資料ID"])
                     old_note = note_by_id.get(rid, "")
+                    salary = float(row["薪資"] or 0)
+                    bonus = float(row["獎金"] or 0)
+                    welfare = float(row["員工福利"] or 0)
+                    new_note = rebuild_note_display_fields(
+                        old_note,
+                        row["獎項"],
+                        row["次數"],
+                        row["備註"],
+                        salary=salary,
+                        bonus=bonus,
+                        welfare=welfare,
+                    )
+                    # 總計依 note 分項重算（含負數沖銷），避免手改獎金後總計仍用舊值相加
+                    total = hr_cost_sum_from_note(new_note)
+                    if total == 0:
+                        total = salary + bonus + welfare
                     update_payroll_record(
                         rid,
                         {
@@ -1714,16 +1731,11 @@ elif section == "資料查詢":
                             "company_name": row["公司名"],
                             "project_name": row["案場"],
                             "roc_year": None if pd.isna(row["年度"]) else int(row["年度"]),
-                            "salary": float(row["薪資"] or 0),
-                            "bonus": float(row["獎金"] or 0),
-                            "welfare": float(row["員工福利"] or 0),
-                            "total_income": float(row["總計"] or 0),
-                            "note": rebuild_note_display_fields(
-                                old_note,
-                                row["獎項"],
-                                row["次數"],
-                                row["備註"],
-                            ),
+                            "salary": salary,
+                            "bonus": bonus,
+                            "welfare": welfare,
+                            "total_income": total,
+                            "note": new_note,
                         },
                     )
                 st.success("已儲存本頁修改。")

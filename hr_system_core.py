@@ -166,8 +166,16 @@ def rebuild_note_display_fields(
     award: object,
     times: object,
     remark: object,
+    salary: float | None = None,
+    bonus: float | None = None,
+    welfare: float | None = None,
 ) -> str:
     text = "" if pd.isna(note) else str(note)
+    replace_money = {
+        "薪資": salary,
+        "獎金": bonus,
+        "員工福利": welfare,
+    }
     kept: list[str] = []
     for segment in text.split(";"):
         seg = segment.strip()
@@ -177,8 +185,13 @@ def rebuild_note_display_fields(
             continue
         if ":" in seg:
             key = seg.split(":", 1)[0].strip()
+            if key in replace_money and replace_money[key] is not None:
+                continue
             if key in _STRUCTURED_NOTE_KEYS:
                 kept.append(seg)
+    for key, val in replace_money.items():
+        if val is not None:
+            kept.append(f"{key}:{float(val)}")
     award_text = clean_text(award)
     times_text = clean_text(times) or parse_note_value(text, "次數") or "1"
     remark_text = clean_text(remark)
@@ -806,8 +819,8 @@ def build_hr_cost_record(
     item_amounts = {name: 0.0 for name in HR_MANUAL_ITEM_OPTIONS}
     if item in item_amounts:
         item_amounts[item] = float(item_amount or 0)
-    elif float(item_amount or 0) > 0:
-        # 項目空白或非薪資/獎金/三節/員工福利時，金額仍計入薪資
+    elif float(item_amount or 0) != 0:
+        # 項目空白或非薪資/獎金/三節/員工福利時，金額仍計入薪資（含負數沖銷）
         item_amounts["薪資"] = float(item_amount or 0)
 
     ins_type = normalize_insurance_type(insurance_type)
@@ -1168,9 +1181,10 @@ def _build_hr_cost_lookups(
         project = str(row.get("project_name") or "")
         company = clean_text(row.get("company_name"))
         cost = float(row.get("total_income") or 0)
-        if cost <= 0:
+        if cost == 0:
             cost = hr_cost_sum_from_note(row.get("note"))
-        if cost <= 0:
+        # 允許負數調整（沖銷）；只略過真正的 0
+        if cost == 0:
             continue
         hr_lookup[(yr, project)] = hr_lookup.get((yr, project), 0) + cost
         hr_company_lookup[(yr, project, company)] = hr_company_lookup.get((yr, project, company), 0) + cost
@@ -1365,7 +1379,7 @@ def build_yearly_stat_frame(df_all: pd.DataFrame) -> pd.DataFrame:
         return pd.DataFrame(columns=YEARLY_STAT_COLS)
 
     def append_yearly(name: str, year: int, amount: float) -> None:
-        if amount <= 0:
+        if amount == 0:
             return
         rows.append({"姓名": name, "年度": year, "金額": amount})
 
@@ -1380,7 +1394,7 @@ def build_yearly_stat_frame(df_all: pd.DataFrame) -> pd.DataFrame:
             continue
         note = row.get("note")
         amount = sum(parse_note_number(note, key) for key in HR_MANUAL_ITEM_OPTIONS)
-        if amount <= 0:
+        if amount == 0:
             amount = float(row.get("salary") or 0) + float(row.get("bonus") or 0)
         append_yearly(name, yr, amount)
 
@@ -1411,7 +1425,7 @@ def build_yearly_stat_frame(df_all: pd.DataFrame) -> pd.DataFrame:
 
 def _personal_income_gross(note: object, row: pd.Series | None = None) -> float:
     gross = sum(parse_note_number(note, key) for key in HR_MANUAL_ITEM_OPTIONS)
-    if gross <= 0 and row is not None:
+    if gross == 0 and row is not None:
         gross = (
             float(row.get("salary") or 0)
             + float(row.get("bonus") or 0)
@@ -1422,25 +1436,25 @@ def _personal_income_gross(note: object, row: pd.Series | None = None) -> float:
 
 
 def _monthly_record_items(note: object, row: pd.Series | None = None) -> list[tuple[str, float]]:
-    """月份總計只顯示薪資／獎金兩列；三節併入薪資（不進獎金）。"""
+    """月份總計只顯示薪資／獎金兩列；三節併入薪資（不進獎金）。允許負數沖銷。"""
     note_salary = parse_note_number(note, "薪資")
     note_bonus = parse_note_number(note, "獎金")
     note_festival = parse_note_number(note, "三節")
 
     salary_amt = note_salary + note_festival
     bonus_amt = note_bonus
-    if salary_amt <= 0 and bonus_amt <= 0 and row is not None:
+    if salary_amt == 0 and bonus_amt == 0 and row is not None:
         row_salary = float(row.get("salary") or 0)
         row_bonus = float(row.get("bonus") or 0)
-        if row_bonus > 0:
+        if row_bonus != 0:
             bonus_amt = row_bonus
-        elif row_salary > 0:
+        elif row_salary != 0:
             salary_amt = row_salary
 
     items: list[tuple[str, float]] = []
-    if salary_amt > 0:
+    if salary_amt != 0:
         items.append(("薪資", salary_amt))
-    if bonus_amt > 0:
+    if bonus_amt != 0:
         items.append(("獎金", bonus_amt))
     return items
 
@@ -1531,7 +1545,7 @@ def build_personal_income_frame(df_all: pd.DataFrame, filter_year: int | None = 
         note = row.get("note")
         amount = _personal_income_gross(note, row)
         income_tax, business_income, health2 = parse_tax_amounts_from_note(note)
-        if amount <= 0 and income_tax == 0 and business_income == 0 and health2 == 0:
+        if amount == 0 and income_tax == 0 and business_income == 0 and health2 == 0:
             continue
         project = str(row.get("project_name") or "")
         key = (yr, project, name)
