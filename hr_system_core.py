@@ -109,7 +109,10 @@ def is_report_visible_source(source_type: object) -> bool:
 def to_number(value: object) -> float:
     if pd.isna(value):
         return 0.0
-    text = str(value).strip().replace(",", "").replace("%", "")
+    text = str(value).strip().replace(",", "").replace("，", "").replace("%", "")
+    text = text.replace("−", "-").replace("－", "-").replace("–", "-")
+    if text.startswith("(") and text.endswith(")"):
+        text = "-" + text[1:-1].strip()
     if text in {"", "-", "nan", "None", "(總計)"}:
         return 0.0
     try:
@@ -177,7 +180,7 @@ def rebuild_note_display_fields(
         "員工福利": welfare,
     }
     kept: list[str] = []
-    for segment in text.split(";"):
+    for segment in re.split(r"[;|]", text):
         seg = segment.strip()
         if not seg:
             continue
@@ -394,7 +397,17 @@ def _normalize_case_note(note: object) -> str:
     return text
 
 
-def _hr_display_item(year: int, project: str, note: str, total: float, company: str = "") -> dict:
+def _hr_display_item(
+    year: int,
+    project: str,
+    note: str,
+    total: float,
+    company: str = "",
+    *,
+    salary: object = None,
+    bonus: object = None,
+    welfare: object = None,
+) -> dict:
     item = {
         "年度": year,
         "公司名": company,
@@ -403,10 +416,10 @@ def _hr_display_item(year: int, project: str, note: str, total: float, company: 
         "勞退": parse_note_number(note, "勞退"),
         "健保": parse_note_number(note, "健保"),
         "二代": parse_note_number(note, "二代"),
-        "薪資": parse_note_number(note, "薪資"),
+        "薪資": _prefer_column_amount(note, "薪資", salary) if salary is not None else parse_note_number(note, "薪資"),
         "三節": parse_note_number(note, "三節"),
-        "獎金": parse_note_number(note, "獎金"),
-        "員工福利": parse_note_number(note, "員工福利"),
+        "獎金": _prefer_column_amount(note, "獎金", bonus) if bonus is not None else parse_note_number(note, "獎金"),
+        "員工福利": _prefer_column_amount(note, "員工福利", welfare) if welfare is not None else parse_note_number(note, "員工福利"),
     }
     # 總計一律用分項加總，避免 total_income 與畫面欄位不一致
     item["總計"] = sum(float(item[k] or 0) for k in HR_COST_SUM_KEYS)
@@ -703,6 +716,9 @@ def parse_roc_date_text(value: object) -> str:
         if roc < 1911:
             roc += 1911
         return f"{roc:04d}-{int(m.group(2)):02d}-{int(m.group(3)):02d}"
+    # 「115/11」沒有日。pandas 會補成 1 號，月份總計再往前移一個月，負數就進錯月、十一月份看起來沒減到。
+    if _YEAR_MONTH_LABEL_RE.match(text):
+        return text
     try:
         ts = pd.to_datetime(value, errors="coerce")
         if pd.notna(ts):
@@ -712,6 +728,25 @@ def parse_roc_date_text(value: object) -> str:
     return text
 
 
+_YEAR_MONTH_LABEL_RE = re.compile(r"^\s*(\d{2,4})\s*[/\-年.]\s*(\d{1,2})\s*月?\s*$")
+
+
+def _year_month_label(value: object) -> tuple[int, int] | None:
+    """「115/11」這種只有年月、沒有日的標籤，直接當報表月份（不再往前移一個月）。"""
+    text = clean_text(value)
+    match = _YEAR_MONTH_LABEL_RE.match(text)
+    if not match:
+        return None
+    year_raw = int(match.group(1))
+    month = int(match.group(2))
+    if month < 1 or month > 12:
+        return None
+    roc_year = year_raw - 1911 if year_raw >= 1911 else year_raw
+    if roc_year < 1:
+        return None
+    return roc_year, month
+
+
 def payroll_report_month_from_date(value: object) -> tuple[int, int] | None:
     """薪資月份：M 月資料對應 (M+1) 月整月（例：1 月 = 2/1～2/29、2 月 = 3/1～3/31）。"""
     text = parse_roc_date_text(value)
@@ -719,7 +754,7 @@ def payroll_report_month_from_date(value: object) -> tuple[int, int] | None:
         return None
     m = re.match(r"(\d+)-(\d+)-(\d+)", text)
     if not m:
-        return None
+        return _year_month_label(text)
     year_raw = int(m.group(1))
     cal_month = int(m.group(2))
     day = int(m.group(3))
@@ -729,6 +764,38 @@ def payroll_report_month_from_date(value: object) -> tuple[int, int] | None:
     if cal_month == 1:
         return roc_year - 1, 12
     return roc_year, cal_month - 1
+
+
+def report_month_from_note(note: object) -> tuple[int, int] | None:
+    """先用 date；沒有完整日期時，改看備註裡的「115/11」。"""
+    date_text = parse_note_value(note, "date")
+    report = payroll_report_month_from_date(date_text) if date_text else None
+    if report is not None:
+        return report
+    return _year_month_label(parse_note_remark(note))
+
+
+def _as_float(value: object) -> float:
+    if value is None:
+        return 0.0
+    try:
+        if pd.isna(value):
+            return 0.0
+    except (TypeError, ValueError):
+        pass
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return to_number(value)
+
+
+def _prefer_column_amount(note: object, key: str, column_value: object) -> float:
+    """欄位與 note 不一致時以資料庫欄位為準。欄位是 0 才沿用 note（金額只寫在 note 的舊資料）。"""
+    note_val = parse_note_number(note, key)
+    col_val = _as_float(column_value)
+    if col_val != 0 and abs(col_val - note_val) > 0.009:
+        return col_val
+    return note_val
 
 
 def _clean_import_col(name: object) -> str:
@@ -1349,7 +1416,7 @@ def build_hr_cost_frame(df_all: pd.DataFrame, filter_year: int | None = None) ->
         return pd.DataFrame(columns=HR_COST_COLS)
 
     new_sources = _filter_sources(df_all, list(NEW_HR_SOURCES))
-    draft: list[tuple[int, str, str, object, float]] = []
+    draft: list[tuple[int, str, str, object, float, object, object, object]] = []
     for _, row in new_sources.iterrows():
         yr = roc_year_from_value(row.get("roc_year"))
         if yr is None:
@@ -1358,13 +1425,35 @@ def build_hr_cost_frame(df_all: pd.DataFrame, filter_year: int | None = None) ->
             continue
         project = str(row.get("project_name") or "")
         company = clean_text(row.get("company_name"))
-        draft.append((yr, project, company, row.get("note"), float(row.get("total_income") or 0)))
+        draft.append(
+            (
+                yr,
+                project,
+                company,
+                row.get("note"),
+                float(row.get("total_income") or 0),
+                row.get("salary"),
+                row.get("bonus"),
+                row.get("welfare"),
+            )
+        )
 
-    sole = _sole_named_company_map([(yr, project, company) for yr, project, company, _, _ in draft])
-    for yr, project, company, note, total in draft:
+    sole = _sole_named_company_map([(yr, project, company) for yr, project, company, *_rest in draft])
+    for yr, project, company, note, total, salary, bonus, welfare in draft:
         if not company:
             company = sole.get((yr, project), "")
-        rows.append(_hr_display_item(yr, project, str(note or ""), total, company))
+        rows.append(
+            _hr_display_item(
+                yr,
+                project,
+                str(note or ""),
+                total,
+                company,
+                salary=salary,
+                bonus=bonus,
+                welfare=welfare,
+            )
+        )
 
     if not rows:
         return pd.DataFrame(columns=HR_COST_COLS)
@@ -1394,8 +1483,8 @@ def build_yearly_stat_frame(df_all: pd.DataFrame) -> pd.DataFrame:
             continue
         note = row.get("note")
         amount = sum(parse_note_number(note, key) for key in HR_MANUAL_ITEM_OPTIONS)
-        if amount == 0:
-            amount = float(row.get("salary") or 0) + float(row.get("bonus") or 0)
+        for key, col in (("薪資", "salary"), ("獎金", "bonus"), ("員工福利", "welfare")):
+            amount += _prefer_column_amount(note, key, row.get(col)) - parse_note_number(note, key)
         append_yearly(name, yr, amount)
 
     if not rows:
@@ -1425,31 +1514,22 @@ def build_yearly_stat_frame(df_all: pd.DataFrame) -> pd.DataFrame:
 
 def _personal_income_gross(note: object, row: pd.Series | None = None) -> float:
     gross = sum(parse_note_number(note, key) for key in HR_MANUAL_ITEM_OPTIONS)
-    if gross == 0 and row is not None:
-        gross = (
-            float(row.get("salary") or 0)
-            + float(row.get("bonus") or 0)
-            + float(row.get("welfare") or 0)
-            + parse_note_number(note, "三節")
-        )
+    if row is not None:
+        for key, col in (("薪資", "salary"), ("獎金", "bonus"), ("員工福利", "welfare")):
+            gross += _prefer_column_amount(note, key, row.get(col)) - parse_note_number(note, key)
     return gross
 
 
 def _monthly_record_items(note: object, row: pd.Series | None = None) -> list[tuple[str, float]]:
     """月份總計只顯示薪資／獎金兩列；三節併入薪資（不進獎金）。允許負數沖銷。"""
-    note_salary = parse_note_number(note, "薪資")
-    note_bonus = parse_note_number(note, "獎金")
     note_festival = parse_note_number(note, "三節")
-
-    salary_amt = note_salary + note_festival
-    bonus_amt = note_bonus
-    if salary_amt == 0 and bonus_amt == 0 and row is not None:
-        row_salary = float(row.get("salary") or 0)
-        row_bonus = float(row.get("bonus") or 0)
-        if row_bonus != 0:
-            bonus_amt = row_bonus
-        elif row_salary != 0:
-            salary_amt = row_salary
+    if row is not None:
+        salary_amt = _prefer_column_amount(note, "薪資", row.get("salary"))
+        bonus_amt = _prefer_column_amount(note, "獎金", row.get("bonus"))
+    else:
+        salary_amt = parse_note_number(note, "薪資")
+        bonus_amt = parse_note_number(note, "獎金")
+    salary_amt += note_festival
 
     items: list[tuple[str, float]] = []
     if salary_amt != 0:
@@ -1492,8 +1572,7 @@ def build_monthly_total_frame(df_all: pd.DataFrame, filter_year: int | None = No
         company = clean_text(row.get("company_name")) or sole.get((yr, project), "")
 
         note = row.get("note")
-        date_text = parse_note_value(note, "date")
-        report = payroll_report_month_from_date(date_text)
+        report = report_month_from_note(note)
         if report is None:
             continue
         _, report_month = report
