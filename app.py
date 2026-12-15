@@ -827,7 +827,7 @@ def parse_personal_income_workbook(file_bytes: bytes) -> List[dict]:
 st.set_page_config(page_title="薪資報表匯入管理系統", layout="wide")
 init_db()
 
-APP_VERSION = "20260524-44"
+APP_VERSION = "20260524-45"
 
 st.markdown(
     """
@@ -1696,12 +1696,20 @@ elif section == "資料查詢":
         st.caption(f"顯示第 {offset + 1}–{offset + len(view_df)} 筆（本頁 {len(view_df)} 筆）。")
 
         editor_key = f"query_inline_editor_p{page}_{page_size}"
+        buffer_key = f"{editor_key}_buffer"
+        ids_key = f"{editor_key}_ids"
         reset_key = f"{editor_key}_reset"
-        if st.session_state.pop(reset_key, False):
+        page_ids = [int(v) for v in view_df["資料ID"].tolist()]
+        if st.session_state.pop(reset_key, False) or st.session_state.get(ids_key) != page_ids:
             st.session_state.pop(editor_key, None)
+            st.session_state[buffer_key] = view_df.copy()
+            st.session_state[ids_key] = page_ids
+        flash = st.session_state.pop("query_save_flash", None)
+        if flash:
+            st.success(flash)
 
         def _cell_changed(before: object, after: object) -> bool:
-            def _norm(value: object) -> object:
+            def _norm(value: object) -> str:
                 if value is None:
                     return ""
                 try:
@@ -1709,51 +1717,44 @@ elif section == "資料查詢":
                         return ""
                 except (TypeError, ValueError):
                     pass
-                return value
+                text = str(value).strip()
+                if text in {"None", "nan", "NaN"}:
+                    return ""
+                return text
 
             b, a = _norm(before), _norm(after)
             try:
-                return abs(float(b) - float(a)) > 0.009
+                if b != "" or a != "":
+                    return abs(float(b) - float(a)) > 0.009
             except (TypeError, ValueError):
-                return str(b).strip() != str(a).strip()
+                pass
+            return b != a
 
-        def _with_editor_edits(base: pd.DataFrame) -> pd.DataFrame:
-            """按鈕送出時，data_editor 回傳值有時還沒含未離開的格子，改以 edited_rows 為準。"""
-            state = st.session_state.get(editor_key)
-            if not isinstance(state, dict):
-                return base
-            out = base.copy()
-            for row_pos, changes in (state.get("edited_rows") or {}).items():
-                try:
-                    idx = out.index[int(row_pos)]
-                except (IndexError, ValueError, TypeError):
-                    continue
-                if not isinstance(changes, dict):
-                    continue
-                for col, val in changes.items():
-                    if col in out.columns:
-                        out.at[idx, col] = val
-            return out
+        def _money(value: object) -> float:
+            num = pd.to_numeric(value, errors="coerce")
+            if pd.isna(num):
+                return 0.0
+            return float(num)
 
         with st.expander("編輯本頁資料（修改後請按儲存）", expanded=False):
-            st.caption("金額可填負數。改完請先點一下別的格子，再按儲存，月份總計才會跟著減。")
+            st.caption("金額可填負數。改完請先點一下別的格子，再按儲存。")
+            # 編輯結果留在 buffer。若每次都喂資料庫原表，按儲存時元件會重開，修改會消失。
             edited = st.data_editor(
-                view_df,
+                st.session_state[buffer_key],
                 use_container_width=True,
                 hide_index=True,
                 height=360,
                 num_rows="fixed",
                 key=editor_key,
-                disabled=["資料ID", "批次ID", "來源"],
+                disabled=["資料ID", "批次ID", "來源", "總計"],
                 column_config={
                     "薪資": st.column_config.NumberColumn("薪資", format="%.0f", step=1),
                     "獎金": st.column_config.NumberColumn("獎金", format="%.0f", step=1),
                     "員工福利": st.column_config.NumberColumn("員工福利", format="%.0f", step=1),
-                    "總計": st.column_config.NumberColumn("總計", format="%.0f", step=1, disabled=True),
+                    "總計": st.column_config.NumberColumn("總計", format="%.0f", step=1),
                 },
             )
             if st.button("儲存本頁編輯", key="save_inline_edit"):
-                edited = _with_editor_edits(edited)
                 original = view_df.set_index("資料ID", drop=False)
                 saved = 0
                 for _, row in edited.iterrows():
@@ -1769,12 +1770,6 @@ elif section == "資料查詢":
                     old_note = note_by_id.get(rid, "")
                     if old_note is None or (isinstance(old_note, float) and pd.isna(old_note)):
                         old_note = ""
-                    def _money(value: object) -> float:
-                        num = pd.to_numeric(value, errors="coerce")
-                        if pd.isna(num):
-                            return 0.0
-                        return float(num)
-
                     salary = _money(row["薪資"])
                     bonus = _money(row["獎金"])
                     welfare = _money(row["員工福利"])
@@ -1794,11 +1789,11 @@ elif section == "資料查詢":
                     update_payroll_record(
                         rid,
                         {
-                            "sheet_name": row["分頁"],
+                            "sheet_name": None if pd.isna(row["分頁"]) else row["分頁"],
                             "employee_name": None if pd.isna(row["姓名"]) else row["姓名"],
                             "company_name": None if pd.isna(row["公司名"]) else row["公司名"],
                             "project_name": None if pd.isna(row["案場"]) else row["案場"],
-                            "roc_year": None if pd.isna(row["年度"]) else int(row["年度"]),
+                            "roc_year": None if pd.isna(row["年度"]) else int(_money(row["年度"])),
                             "salary": salary,
                             "bonus": bonus,
                             "welfare": welfare,
@@ -1808,10 +1803,14 @@ elif section == "資料查詢":
                     )
                     saved += 1
                 if saved == 0:
-                    st.warning("沒有偵測到修改。請先點一下表格外面，再按儲存。")
+                    st.session_state[buffer_key] = edited.copy()
+                    st.warning("沒有偵測到修改。請先點一下別的格子，再按儲存。")
                 else:
+                    st.session_state["query_save_flash"] = f"已儲存 {saved} 筆修改。"
                     st.session_state[reset_key] = True
                     st.rerun()
+            else:
+                st.session_state[buffer_key] = edited.copy()
         delete_ids_text = st.text_input(
             "刪除資料ID（逗號分隔）",
             placeholder="請填「資料ID」，例如 12,15",
