@@ -798,16 +798,29 @@ def _prefer_column_amount(note: object, key: str, column_value: object) -> float
     return note_val
 
 
-def _salary_for_report(note: object, column_value: object, welfare_value: object = None) -> float:
-    """薪資只採用薪資欄。福利列（薪資欄是 0）不要因為 note 還寫著薪資而被加進去。"""
-    note_val = parse_note_number(note, "薪資")
-    col_val = _as_float(column_value)
+def _welfare_amount(note: object, welfare_value: object = None) -> float:
     welfare_note = parse_note_number(note, "員工福利")
     welfare_col = _as_float(welfare_value) if welfare_value is not None else 0.0
-    welfare = welfare_col if welfare_col != 0 else welfare_note
+    return welfare_col if welfare_col != 0 else welfare_note
+
+
+def _is_welfare_row(note: object, salary_value: object, welfare_value: object = None) -> bool:
+    """薪資欄是 0，而且這列是員工福利或績效，就不是薪資。"""
+    if _as_float(salary_value) != 0:
+        return False
+    if _welfare_amount(note, welfare_value) != 0:
+        return True
+    return parse_note_value(note, "獎項") == "績效"
+
+
+def _salary_for_report(note: object, column_value: object, welfare_value: object = None) -> float:
+    """薪資只採用薪資欄。福利／績效列不要因為 note 還寫著薪資而被加進去。"""
+    note_val = parse_note_number(note, "薪資")
+    col_val = _as_float(column_value)
+    welfare = _welfare_amount(note, welfare_value)
+    if _is_welfare_row(note, column_value, welfare_value):
+        return 0.0
     if col_val == 0:
-        if welfare != 0:
-            return 0.0
         return note_val
     if welfare != 0 and note_val != 0 and abs(col_val - (note_val + welfare)) <= 0.009:
         return note_val
@@ -1546,6 +1559,9 @@ def _monthly_record_items(note: object, row: pd.Series | None = None) -> list[tu
     if row is not None:
         salary_amt = _salary_for_report(note, row.get("salary"), row.get("welfare"))
         bonus_amt = _prefer_column_amount(note, "獎金", row.get("bonus"))
+        # 福利／績效列的三節也不要灌進月份薪資
+        if _is_welfare_row(note, row.get("salary"), row.get("welfare")):
+            note_festival = 0.0
     else:
         salary_amt = parse_note_number(note, "薪資")
         bonus_amt = parse_note_number(note, "獎金")
