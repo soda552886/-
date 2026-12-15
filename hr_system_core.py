@@ -99,7 +99,8 @@ LEGACY_CASE_SOURCES = {"薪資占比", "總表主表手動", "總表主表調整
 LEGACY_HR_SOURCES = {"個人所得", "個人所得手動", "薪資獎金統計", "在職年手動", "在職年調整"}
 NEW_CASE_SOURCES = {"全案總表", "全案總表手動", "全案總表調整"}
 NEW_HR_SOURCES = {"人事成本", "人事成本手動", "人事成本調整"}
-REPORT_VISIBLE_SOURCES = NEW_CASE_SOURCES | NEW_HR_SOURCES
+MONTHLY_ADJUST_SOURCE = "月份調整"
+REPORT_VISIBLE_SOURCES = NEW_CASE_SOURCES | NEW_HR_SOURCES | {MONTHLY_ADJUST_SOURCE}
 
 
 def is_report_visible_source(source_type: object) -> bool:
@@ -1553,18 +1554,31 @@ def _personal_income_gross(note: object, row: pd.Series | None = None) -> float:
     return gross
 
 
+def _is_performance_row(note: object) -> bool:
+    """獎項或備註寫著績效的列，整列都不算月份薪資。"""
+    if parse_note_value(note, "獎項") == "績效":
+        return True
+    return "績效" in parse_note_remark(note)
+
+
 def _monthly_record_items(note: object, row: pd.Series | None = None) -> list[tuple[str, float]]:
     """月份總計只顯示薪資／獎金兩列；三節併入薪資（不進獎金）。允許負數沖銷。"""
     note_festival = parse_note_number(note, "三節")
-    if row is not None:
+    if row is not None and _is_performance_row(note):
+        salary_amt = 0.0
+        bonus_amt = _prefer_column_amount(note, "獎金", row.get("bonus"))
+        note_festival = 0.0
+    elif row is not None:
         salary_amt = _salary_for_report(note, row.get("salary"), row.get("welfare"))
         bonus_amt = _prefer_column_amount(note, "獎金", row.get("bonus"))
-        # 福利／績效列的三節也不要灌進月份薪資
+        # 福利列的三節也不要灌進月份薪資
         if _is_welfare_row(note, row.get("salary"), row.get("welfare")):
             note_festival = 0.0
     else:
-        salary_amt = parse_note_number(note, "薪資")
+        salary_amt = 0.0 if _is_performance_row(note) else parse_note_number(note, "薪資")
         bonus_amt = parse_note_number(note, "獎金")
+        if _is_performance_row(note):
+            note_festival = 0.0
     salary_amt += note_festival
 
     items: list[tuple[str, float]] = []
@@ -1581,7 +1595,7 @@ def build_monthly_total_frame(df_all: pd.DataFrame, filter_year: int | None = No
 
     buckets: dict[tuple[int, str, str, str], dict[str, float | int | str]] = {}
 
-    new_sources = _filter_sources(df_all, list(NEW_HR_SOURCES))
+    new_sources = _filter_sources(df_all, [*NEW_HR_SOURCES, MONTHLY_ADJUST_SOURCE])
     sole_pairs: list[tuple[int, str, str]] = []
     for _, row in new_sources.iterrows():
         yr = roc_year_from_value(row.get("roc_year"))

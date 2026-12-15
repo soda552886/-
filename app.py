@@ -42,7 +42,9 @@ from hr_system_core import (
     HR_COST_COLS,
     HR_ITEM_OPTIONS,
     HR_MANUAL_ITEM_OPTIONS,
+    MONTHLY_ADJUST_SOURCE,
     MONTHLY_TOTAL_COLS,
+    MONTH_LABELS,
     PERSONAL_INCOME_COLS,
     PROJECT_OPTIONS,
     SITE_PROJECT_OPTIONS,
@@ -69,6 +71,7 @@ from hr_system_core import (
     rebuild_note_display_fields,
     parse_hr_system_workbook,
     parse_note_number,
+    report_month_from_note,
     roc_year_from_value,
 )
 
@@ -827,7 +830,7 @@ def parse_personal_income_workbook(file_bytes: bytes) -> List[dict]:
 st.set_page_config(page_title="薪資報表匯入管理系統", layout="wide")
 init_db()
 
-APP_VERSION = "20260524-47"
+APP_VERSION = "20260524-48"
 
 st.markdown(
     """
@@ -1272,8 +1275,97 @@ elif section == "報表呈現":
             st.caption(
                 "依「年度 + 公司名 + 案場 + 項目（薪資、獎金）」彙總；年度與全案總表相同（依匯入年度）。"
                 "薪資含三節；每月依發薪日期歸月：1 月 = 2 月整月、2 月 = 3 月整月，以此類推。"
+                "獎項或備註是績效的列不計入薪資。"
                 "（全案總表人事成本另含勞健退等，與本表薪資/獎金加總可能不同。）"
             )
+
+            with st.expander("手動調整月份金額", expanded=True):
+                st.caption("數字不對就在這裡加減，只改月份總計，不動原本的明細。例如 8 月薪資多了 2000，金額填 -2000。")
+                saved_msg = st.session_state.pop("monthly_adjust_flash", None)
+                if saved_msg:
+                    st.success(saved_msg)
+                c1, c2, c3 = st.columns(3)
+                year_labels = list(YEAR_OPTIONS)
+                default_year = str(filter_year) if filter_year is not None and str(filter_year) in year_labels else "115"
+                with c1:
+                    adj_year = st.selectbox(
+                        "年度",
+                        year_labels,
+                        index=year_labels.index(default_year),
+                        key="adj_year",
+                    )
+                    adj_item = st.selectbox("項目", ["薪資", "獎金"], key="adj_item")
+                with c2:
+                    company_labels = get_company_options()
+                    adj_company = st.selectbox("公司名", company_labels, key="adj_company")
+                    adj_month_label = st.selectbox("月份", list(MONTH_LABELS), index=7, key="adj_month")
+                with c3:
+                    project_labels = get_project_options()
+                    project_index = project_labels.index("麗寶鐸藝") if "麗寶鐸藝" in project_labels else 0
+                    adj_project = st.selectbox("案場", project_labels, index=project_index, key="adj_project")
+                    adj_amount = st.number_input("金額（可填負數）", value=0.0, step=1.0, key="adj_amount")
+                if st.button("加入調整", key="add_monthly_adjust"):
+                    if abs(float(adj_amount)) < 0.009:
+                        st.warning("金額不能是 0。")
+                    else:
+                        month_num = list(MONTH_LABELS).index(adj_month_label) + 1
+                        salary = float(adj_amount) if adj_item == "薪資" else 0.0
+                        bonus = float(adj_amount) if adj_item == "獎金" else 0.0
+                        note = append_note_parts(
+                            [
+                                f"薪資:{salary}",
+                                "三節:0",
+                                f"獎金:{bonus}",
+                                "員工福利:0",
+                                f"{int(adj_year)}/{month_num:02d}",
+                            ]
+                        )
+                        save_import_records(
+                            MONTHLY_ADJUST_SOURCE,
+                            "手動調整",
+                            [
+                                {
+                                    "sheet_name": "月份調整",
+                                    "employee_name": "手動調整",
+                                    "company_name": adj_company,
+                                    "project_name": adj_project,
+                                    "roc_year": int(adj_year),
+                                    "salary": salary,
+                                    "bonus": bonus,
+                                    "welfare": 0.0,
+                                    "total_income": float(adj_amount),
+                                    "note": note,
+                                }
+                            ],
+                        )
+                        st.session_state["monthly_adjust_flash"] = (
+                            f"已加入 {adj_project} {int(adj_year)}年{adj_month_label}{adj_item} {float(adj_amount):,.0f}。"
+                        )
+                        st.rerun()
+
+                adj_rows = df_all[df_all["source_type"] == MONTHLY_ADJUST_SOURCE].copy()
+                if filter_year is not None and not adj_rows.empty:
+                    adj_rows = adj_rows[pd.to_numeric(adj_rows["roc_year"], errors="coerce") == int(filter_year)]
+                if adj_rows.empty:
+                    st.caption("目前沒有手動調整。要改金額就刪掉再重加。")
+                else:
+                    st.caption("要改金額就刪掉再重加。")
+                    for _, rec in adj_rows.iterrows():
+                        report = report_month_from_note(rec.get("note"))
+                        month_label = MONTH_LABELS[report[1] - 1] if report else ""
+                        salary_val = float(rec.get("salary") or 0)
+                        bonus_val = float(rec.get("bonus") or 0)
+                        item_name = "獎金" if salary_val == 0 and bonus_val != 0 else "薪資"
+                        amount = bonus_val if item_name == "獎金" else salary_val
+                        line, remove = st.columns([5, 1])
+                        line.write(
+                            f"{rec.get('company_name') or ''} {rec.get('project_name') or ''} "
+                            f"{int(float(rec.get('roc_year') or 0))}年{month_label}{item_name} {amount:,.0f}"
+                        )
+                        if remove.button("刪除", key=f"del_monthly_adjust_{int(rec['id'])}"):
+                            delete_payroll_records([int(rec["id"])])
+                            st.session_state["monthly_adjust_flash"] = "已刪除這筆調整。"
+                            st.rerun()
 
 elif section == "手動新增":
     st.subheader("手動新增資料")
