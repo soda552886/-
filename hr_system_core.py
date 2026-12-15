@@ -416,7 +416,7 @@ def _hr_display_item(
         "勞退": parse_note_number(note, "勞退"),
         "健保": parse_note_number(note, "健保"),
         "二代": parse_note_number(note, "二代"),
-        "薪資": _prefer_column_amount(note, "薪資", salary) if salary is not None else parse_note_number(note, "薪資"),
+        "薪資": _salary_for_report(note, salary) if salary is not None else parse_note_number(note, "薪資"),
         "三節": parse_note_number(note, "三節"),
         "獎金": _prefer_column_amount(note, "獎金", bonus) if bonus is not None else parse_note_number(note, "獎金"),
         "員工福利": _prefer_column_amount(note, "員工福利", welfare) if welfare is not None else parse_note_number(note, "員工福利"),
@@ -796,6 +796,25 @@ def _prefer_column_amount(note: object, key: str, column_value: object) -> float
     if col_val != 0 and abs(col_val - note_val) > 0.009:
         return col_val
     return note_val
+
+
+def _salary_for_report(note: object, column_value: object) -> float:
+    """薪資不要把員工福利再加進去。
+
+    有些列的薪資欄位存的是「薪資＋員工福利」，note 仍是分開的。
+    這種列若改信欄位，月份總計的薪資就會把福利併進去。
+    """
+    note_val = parse_note_number(note, "薪資")
+    col_val = _as_float(column_value)
+    welfare = parse_note_number(note, "員工福利")
+    if welfare != 0 and col_val != 0:
+        if abs(col_val - (note_val + welfare)) <= 0.009:
+            return note_val
+        if note_val == 0 and abs(col_val - welfare) <= 0.009:
+            return 0.0
+    if note_val != 0:
+        return note_val
+    return col_val
 
 
 def _clean_import_col(name: object) -> str:
@@ -1483,7 +1502,8 @@ def build_yearly_stat_frame(df_all: pd.DataFrame) -> pd.DataFrame:
             continue
         note = row.get("note")
         amount = sum(parse_note_number(note, key) for key in HR_MANUAL_ITEM_OPTIONS)
-        for key, col in (("薪資", "salary"), ("獎金", "bonus"), ("員工福利", "welfare")):
+        amount += _salary_for_report(note, row.get("salary")) - parse_note_number(note, "薪資")
+        for key, col in (("獎金", "bonus"), ("員工福利", "welfare")):
             amount += _prefer_column_amount(note, key, row.get(col)) - parse_note_number(note, key)
         append_yearly(name, yr, amount)
 
@@ -1515,7 +1535,8 @@ def build_yearly_stat_frame(df_all: pd.DataFrame) -> pd.DataFrame:
 def _personal_income_gross(note: object, row: pd.Series | None = None) -> float:
     gross = sum(parse_note_number(note, key) for key in HR_MANUAL_ITEM_OPTIONS)
     if row is not None:
-        for key, col in (("薪資", "salary"), ("獎金", "bonus"), ("員工福利", "welfare")):
+        gross += _salary_for_report(note, row.get("salary")) - parse_note_number(note, "薪資")
+        for key, col in (("獎金", "bonus"), ("員工福利", "welfare")):
             gross += _prefer_column_amount(note, key, row.get(col)) - parse_note_number(note, key)
     return gross
 
@@ -1524,7 +1545,7 @@ def _monthly_record_items(note: object, row: pd.Series | None = None) -> list[tu
     """月份總計只顯示薪資／獎金兩列；三節併入薪資（不進獎金）。允許負數沖銷。"""
     note_festival = parse_note_number(note, "三節")
     if row is not None:
-        salary_amt = _prefer_column_amount(note, "薪資", row.get("salary"))
+        salary_amt = _salary_for_report(note, row.get("salary"))
         bonus_amt = _prefer_column_amount(note, "獎金", row.get("bonus"))
     else:
         salary_amt = parse_note_number(note, "薪資")
